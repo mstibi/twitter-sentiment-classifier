@@ -9,6 +9,17 @@ A Streamlit app that classifies a tweet, comment, or review as **Positive**, **N
 3. A trained model predicts sentiment
 4. You see the label and (when available) confidence
 
+## TweetClaw Export Upload
+
+The app can also batch-analyze a reviewed TweetClaw export in JSON, JSONL,
+NDJSON, or CSV format. Upload the export in the TweetClaw section, and the app
+will read common tweet fields such as `text`, `author`, `created_at`, `url`,
+and `id`, then score every tweet with the selected model.
+
+Use only exports that are approved for local analysis. Do not include API keys,
+cookies, direct messages, private account data, or unpublished drafts. The app
+keeps analysis local and lets you download the batch sentiment results as CSV.
+
 ## Project Structure
 
 ```
