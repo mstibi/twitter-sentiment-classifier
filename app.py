@@ -1,4 +1,5 @@
 import os
+import json
 import joblib
 import pandas as pd
 import streamlit as st
@@ -23,6 +24,11 @@ MODEL_NAME_MAP = {
 }
 
 EXCLUDED_MODEL_KEYS = {"lgbm_svd"}
+TEXT_FIELDS = ("text", "tweet", "content", "body", "full_text")
+AUTHOR_FIELDS = ("author", "username", "screen_name", "user")
+TIME_FIELDS = ("created_at", "createdAt", "timestamp", "time", "date")
+URL_FIELDS = ("url", "permalink", "link")
+ID_FIELDS = ("id", "tweet_id", "tweetId")
 
 
 st.set_page_config(
@@ -69,6 +75,106 @@ def list_model_files():
         for filename in os.listdir(MODELS_DIR)
         if filename.endswith(".pkl")
     ]
+
+
+def first_value(row, fields):
+    lowered = {str(key).lower(): value for key, value in row.items()}
+    for field in fields:
+        value = row.get(field)
+        if value is None:
+            value = lowered.get(field.lower())
+        if value is None or isinstance(value, (dict, list)) or pd.isna(value):
+            continue
+        text_value = str(value).strip()
+        if text_value:
+            return text_value
+    return ""
+
+
+def unwrap_record(value):
+    if not isinstance(value, dict):
+        return None
+    for key in ("tweet", "post", "item", "record"):
+        nested = value.get(key)
+        if isinstance(nested, dict):
+            merged = dict(nested)
+            for parent_key in ("query", "keyword", "entity", "label"):
+                if parent_key in value and parent_key not in merged:
+                    merged[parent_key] = value[parent_key]
+            return merged
+    return value
+
+
+def records_from_json(value):
+    if isinstance(value, list):
+        return [record for item in value if (record := unwrap_record(item))]
+    if isinstance(value, dict):
+        for key in ("tweets", "posts", "results", "items", "data", "records"):
+            nested = value.get(key)
+            if isinstance(nested, list):
+                return [record for item in nested if (record := unwrap_record(item))]
+        record = unwrap_record(value)
+        return [record] if record else []
+    return []
+
+
+def read_tweetclaw_records(uploaded_file):
+    if uploaded_file.name.lower().endswith(".csv"):
+        return pd.read_csv(uploaded_file).to_dict("records")
+
+    text = uploaded_file.getvalue().decode("utf-8")
+    try:
+        return records_from_json(json.loads(text))
+    except json.JSONDecodeError:
+        records = []
+        for line_number, line in enumerate(text.splitlines(), start=1):
+            if not line.strip():
+                continue
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"Invalid JSONL on line {line_number}: {error}") from error
+            record = unwrap_record(value)
+            if record:
+                records.append(record)
+        return records
+
+
+def normalize_tweetclaw_records(records):
+    rows = []
+    for record in records:
+        text = first_value(record, TEXT_FIELDS)
+        if not text:
+            continue
+        rows.append({
+            "Text": text,
+            "Author": first_value(record, AUTHOR_FIELDS),
+            "Created At": first_value(record, TIME_FIELDS),
+            "URL": first_value(record, URL_FIELDS),
+            "Source ID": first_value(record, ID_FIELDS),
+        })
+    return pd.DataFrame(rows)
+
+
+def predict_text(model, text):
+    cleaned_text = clean_text(text)
+    if cleaned_text.strip() == "":
+        return None
+
+    prediction = model.predict([cleaned_text])[0]
+    confidence = None
+
+    if hasattr(model, "predict_proba"):
+        proba = model.predict_proba([cleaned_text])[0]
+        classes = list(model.classes_)
+        if prediction in classes:
+            confidence = proba[classes.index(prediction)]
+
+    return {
+        "prediction": prediction,
+        "confidence": confidence,
+        "cleaned_text": cleaned_text,
+    }
 
 
 def main():
@@ -149,23 +255,17 @@ def main():
         if text.strip() == "":
             st.warning("Please enter some text before analysis.")
         else:
-            cleaned_text = clean_text(text)
+            result = predict_text(model, text)
 
-            if cleaned_text.strip() == "":
+            if result is None:
                 st.error(
                     "After preprocessing, no meaningful words remain in your input. "
                     "Try writing a longer or different sentence."
                 )
                 return
 
-            prediction = model.predict([cleaned_text])[0]
-            confidence = None
-
-            if hasattr(model, "predict_proba"):
-                proba = model.predict_proba([cleaned_text])[0]
-                classes = list(model.classes_)
-                if prediction in classes:
-                    confidence = proba[classes.index(prediction)]
+            prediction = result["prediction"]
+            confidence = result["confidence"]
 
             st.subheader("Result")
 
@@ -200,7 +300,56 @@ def main():
                 st.warning("Confidence score is not available for this model.")
 
             with st.expander("Show preprocessed text"):
-                st.write(cleaned_text if cleaned_text else "_[empty after preprocessing]_")
+                st.write(result["cleaned_text"] if result["cleaned_text"] else "_[empty after preprocessing]_")
+
+    st.divider()
+
+    st.subheader("Batch Analyze TweetClaw Export")
+
+    tweetclaw_file = st.file_uploader(
+        "Upload a reviewed TweetClaw export",
+        type=["json", "jsonl", "ndjson", "csv"]
+    )
+
+    if tweetclaw_file is not None:
+        try:
+            tweetclaw_rows = normalize_tweetclaw_records(
+                read_tweetclaw_records(tweetclaw_file)
+            )
+        except (UnicodeDecodeError, ValueError) as error:
+            st.error(f"Could not read TweetClaw export: {error}")
+        else:
+            if tweetclaw_rows.empty:
+                st.warning("No tweet text found in the uploaded export.")
+            else:
+                results = []
+                for _, row in tweetclaw_rows.iterrows():
+                    result = predict_text(model, row["Text"])
+                    if result is None:
+                        continue
+                    results.append({
+                        **row.to_dict(),
+                        "Prediction": result["prediction"],
+                        "Confidence": (
+                            round(result["confidence"] * 100, 1)
+                            if result["confidence"] is not None
+                            else None
+                        ),
+                        "Preprocessed Text": result["cleaned_text"],
+                    })
+
+                if results:
+                    batch_df = pd.DataFrame(results)
+                    st.dataframe(batch_df, use_container_width=True)
+                    st.bar_chart(batch_df["Prediction"].value_counts())
+                    st.download_button(
+                        "Download Results CSV",
+                        batch_df.to_csv(index=False),
+                        file_name="tweetclaw_sentiment_results.csv",
+                        mime="text/csv"
+                    )
+                else:
+                    st.warning("No uploaded tweets survived preprocessing.")
 
     st.divider()
 
